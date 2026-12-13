@@ -9,6 +9,7 @@ import (
 
 	"pintu-backend/src/dtos"
 	"pintu-backend/src/modules/models"
+	"pintu-backend/src/utils"
 
 	"github.com/jung-kurt/gofpdf"
 )
@@ -100,6 +101,14 @@ func (s *AbsensiServiceImpl) exportPDFGuruKelas(req *dtos.ExportAbsensiExcelRequ
 	startDate := time.Date(*req.Tahun, time.Month(*req.Bulan), 1, 0, 0, 0, 0, time.UTC)
 	endDate := startDate.AddDate(0, 1, -1)
 	daysInMonth := endDate.Day()
+
+	// Get Indonesian holidays for this year
+	holidays, holidayErr := utils.GetIndonesianHolidays(*req.Tahun)
+	if holidayErr != nil {
+		// If holiday API fails, just log and continue without holiday highlighting
+		fmt.Printf("Warning: gagal mengambil data hari libur: %v\n", holidayErr)
+		holidays = make(map[string]utils.Holiday)
+	}
 
 	// Get all absensi data for this month
 	var absensiList []models.RekapitulasiAbsensi
@@ -238,21 +247,54 @@ func (s *AbsensiServiceImpl) exportPDFGuruKelas(req *dtos.ExportAbsensiExcelRequ
 
 		// Date columns
 		for day := 1; day <= daysInMonth; day++ {
-			status, exists := absensiMap[pdr.ID][day]
+			// Determine the date for this day
+			currentDate := time.Date(*req.Tahun, time.Month(*req.Bulan), day, 0, 0, 0, 0, time.UTC)
+			
+			// Check if weekend or holiday
+			isWeekend := utils.IsWeekend(currentDate)
+			isHoliday := utils.IsHoliday(currentDate, holidays)
+			
+			// Set fill color based on day type
+			fill := false
 			mark := "-"
-			if exists {
-				switch status {
-				case "hadir":
-					mark = "v" // Using simple 'v' for checkmark
-				case "sakit":
-					mark = "S"
-				case "izin":
-					mark = "I"
-				case "alpa":
-					mark = "A"
+			
+			if isWeekend {
+				// Red background for weekend, empty cell
+				pdf.SetFillColor(255, 0, 0)
+				pdf.SetTextColor(255, 255, 255)
+				fill = true
+				mark = "" // Empty cell
+			} else if isHoliday {
+				// Black background for holiday, empty cell
+				pdf.SetFillColor(0, 0, 0) // Black
+				pdf.SetTextColor(255, 255, 255) // White text
+				fill = true
+				mark = "" // Empty cell
+			} else {
+				// Reset to default colors for regular days
+				pdf.SetFillColor(255, 255, 255)
+				pdf.SetTextColor(0, 0, 0)
+				
+				// Show attendance data
+				status, exists := absensiMap[pdr.ID][day]
+				if exists {
+					switch status {
+					case "hadir":
+						mark = "v" // Using simple 'v' for checkmark
+					case "sakit":
+						mark = "S"
+					case "izin":
+						mark = "I"
+					case "alpa":
+						mark = "A"
+					}
 				}
 			}
-			pdf.CellFormat(dateWidth, 6, mark, "1", 0, "C", false, 0, "")
+			
+			pdf.CellFormat(dateWidth, 6, mark, "1", 0, "C", fill, 0, "")
+			
+			// Reset text color for next cell
+			pdf.SetTextColor(0, 0, 0)
 		}
 
 		// Summary columns
@@ -315,6 +357,14 @@ func (s *AbsensiServiceImpl) exportPDFGuruKelas(req *dtos.ExportAbsensiExcelRequ
 
 // exportPDFGuruBidangStudiBulan exports PDF for guru bidang studi per bulan
 func (s *AbsensiServiceImpl) exportPDFGuruBidangStudiBulan(req *dtos.ExportAbsensiExcelRequest, rombelNama, tahunPelajaranNama, bidangStudiNama string) ([]byte, error) {
+	// Get Indonesian holidays for this year
+	holidays, holidayErr := utils.GetIndonesianHolidays(*req.Tahun)
+	if holidayErr != nil {
+		// If holiday API fails, just log and continue without holiday highlighting
+		fmt.Printf("Warning: gagal mengambil data hari libur: %v\n", holidayErr)
+		holidays = make(map[string]utils.Holiday)
+	}
+
 	// Get all students
 	var pesertaDidikRombels []models.PesertaDidikRombel
 	if err := s.db.Preload("PesertaDidik", "status = ?", "active").
@@ -347,9 +397,16 @@ func (s *AbsensiServiceImpl) exportPDFGuruBidangStudiBulan(req *dtos.ExportAbsen
 
 	// Determine max pertemuan
 	maxPertemuan := 5
+	pertemuanDateMap := make(map[int]time.Time) // pertemuan_ke -> full date for color determination
 	for _, absensi := range absensiList {
 		if absensi.PertemuanKe != nil && *absensi.PertemuanKe > maxPertemuan {
 			maxPertemuan = *absensi.PertemuanKe
+		}
+		// Store tanggal for each pertemuan (take first occurrence)
+		if absensi.PertemuanKe != nil {
+			if _, exists := pertemuanDateMap[*absensi.PertemuanKe]; !exists {
+				pertemuanDateMap[*absensi.PertemuanKe] = absensi.Tanggal
+			}
 		}
 	}
 
@@ -474,21 +531,55 @@ func (s *AbsensiServiceImpl) exportPDFGuruBidangStudiBulan(req *dtos.ExportAbsen
 		pdf.CellFormat(plWidth, 6, jenisKelamin, "1", 0, "C", false, 0, "")
 
 		for p := 1; p <= maxPertemuan; p++ {
-			status, exists := absensiMap[pdr.ID][p]
+			// Check if weekend or holiday
+			isWeekend := false
+			isHoliday := false
+			
+			if currentDate, exists := pertemuanDateMap[p]; exists {
+				isWeekend = utils.IsWeekend(currentDate)
+				isHoliday = utils.IsHoliday(currentDate, holidays)
+			}
+			
+			fill := false
 			mark := "-"
-			if exists {
-				switch status {
-				case "hadir":
-					mark = "v" // Using simple 'v' for checkmark
-				case "sakit":
-					mark = "S"
-				case "izin":
-					mark = "I"
-				case "alpa":
-					mark = "A"
+			
+			if isWeekend {
+				// Red background for weekend, empty cell
+				pdf.SetFillColor(255, 0, 0)
+				pdf.SetTextColor(255, 255, 255)
+				fill = true
+				mark = "" // Empty cell
+			} else if isHoliday {
+				// Black background for holiday, empty cell
+				pdf.SetFillColor(0, 0, 0) // Black
+				pdf.SetTextColor(255, 255, 255) // White text
+				fill = true
+				mark = "" // Empty cell
+			} else {
+				// Reset to default colors for regular days
+				pdf.SetFillColor(255, 255, 255)
+				pdf.SetTextColor(0, 0, 0)
+				
+				// Show attendance data
+				status, exists := absensiMap[pdr.ID][p]
+				if exists {
+					switch status {
+					case "hadir":
+						mark = "v" // Using simple 'v' for checkmark
+					case "sakit":
+						mark = "S"
+					case "izin":
+						mark = "I"
+					case "alpa":
+						mark = "A"
+					}
 				}
 			}
-			pdf.CellFormat(pertemuanWidth, 6, mark, "1", 0, "C", false, 0, "")
+			
+			pdf.CellFormat(pertemuanWidth, 6, mark, "1", 0, "C", fill, 0, "")
+			
+			// Reset text color for next cell
+			pdf.SetTextColor(0, 0, 0)
 		}
 
 		pdf.CellFormat(siaWidth, 6, fmt.Sprintf("%d", totalSakit), "1", 0, "C", false, 0, "")
@@ -550,6 +641,34 @@ func (s *AbsensiServiceImpl) exportPDFGuruBidangStudiBulan(req *dtos.ExportAbsen
 
 // exportPDFGuruBidangStudiSemester exports PDF for guru bidang studi per semester
 func (s *AbsensiServiceImpl) exportPDFGuruBidangStudiSemester(req *dtos.ExportAbsensiExcelRequest, rombelNama, tahunPelajaranNama, bidangStudiNama string) ([]byte, error) {
+	// Determine year from tahun pelajaran name (format: "2024/2025")
+	// For semester 1 (Jul-Dec), use the first year
+	// For semester 2 (Jan-Jun), use the second year
+	var year int
+	if len(tahunPelajaranNama) >= 4 {
+		if *req.Semester == 1 {
+			fmt.Sscanf(tahunPelajaranNama[:4], "%d", &year)
+		} else {
+			// Extract second year from format "2024/2025"
+			if len(tahunPelajaranNama) >= 9 {
+				fmt.Sscanf(tahunPelajaranNama[5:9], "%d", &year)
+			} else {
+				fmt.Sscanf(tahunPelajaranNama[:4], "%d", &year)
+				year++ // Next year for semester 2
+			}
+		}
+	} else {
+		year = time.Now().Year()
+	}
+
+	// Get Indonesian holidays for this year
+	holidays, holidayErr := utils.GetIndonesianHolidays(year)
+	if holidayErr != nil {
+		// If holiday API fails, just log and continue without holiday highlighting
+		fmt.Printf("Warning: gagal mengambil data hari libur: %v\n", holidayErr)
+		holidays = make(map[string]utils.Holiday)
+	}
+
 	// Get all students
 	var pesertaDidikRombels []models.PesertaDidikRombel
 	if err := s.db.Preload("PesertaDidik", "status = ?", "active").
@@ -588,8 +707,11 @@ func (s *AbsensiServiceImpl) exportPDFGuruBidangStudiSemester(req *dtos.ExportAb
 
 	// Build month-pertemuan map
 	monthPertemuanMap := make(map[int]map[uint]map[int]string) // [month][student_id][pertemuan] = status
+	monthPertemuanDateMap := make(map[int]map[int]time.Time)   // [month][pertemuan] = date for color determination
+	
 	for month := startMonth; month <= endMonth; month++ {
 		monthPertemuanMap[month] = make(map[uint]map[int]string)
+		monthPertemuanDateMap[month] = make(map[int]time.Time)
 	}
 
 	for _, absensi := range absensiList {
@@ -599,6 +721,11 @@ func (s *AbsensiServiceImpl) exportPDFGuruBidangStudiSemester(req *dtos.ExportAb
 		}
 		if absensi.PertemuanKe != nil {
 			monthPertemuanMap[month][absensi.PesertaDidikRombelID][*absensi.PertemuanKe] = absensi.Status
+			
+			// Store date for first occurrence of this pertemuan in this month
+			if _, exists := monthPertemuanDateMap[month][*absensi.PertemuanKe]; !exists {
+				monthPertemuanDateMap[month][*absensi.PertemuanKe] = absensi.Tanggal
+			}
 		}
 	}
 
@@ -724,21 +851,55 @@ func (s *AbsensiServiceImpl) exportPDFGuruBidangStudiSemester(req *dtos.ExportAb
 		// Data for each month and pertemuan
 		for month := startMonth; month <= endMonth; month++ {
 			for p := 1; p <= pertemuanPerMonth; p++ {
+				// Check if weekend or holiday
+				isWeekend := false
+				isHoliday := false
+				
+				if currentDate, exists := monthPertemuanDateMap[month][p]; exists {
+					isWeekend = utils.IsWeekend(currentDate)
+					isHoliday = utils.IsHoliday(currentDate, holidays)
+				}
+				
+				fill := false
 				mark := "-"
-				if studentData, exists := monthPertemuanMap[month][pdr.ID]; exists {
-					status := studentData[p]
-					switch status {
-					case "hadir":
-						mark = "v"
-					case "sakit":
-						mark = "S"
-					case "izin":
-						mark = "I"
-					case "alpa":
-						mark = "A"
+				
+				if isWeekend {
+					// Red background for weekend, empty cell
+					pdf.SetFillColor(255, 0, 0)
+					pdf.SetTextColor(255, 255, 255)
+					fill = true
+					mark = "" // Empty cell
+				} else if isHoliday {
+					// Gray background for holiday, empty cell
+					pdf.SetFillColor(190, 190, 190)
+					pdf.SetTextColor(0, 0, 0)
+					fill = true
+					mark = "" // Empty cell
+				} else {
+					// Reset to default colors for regular days
+					pdf.SetFillColor(255, 255, 255)
+					pdf.SetTextColor(0, 0, 0)
+					
+					// Show attendance data
+					if studentData, exists := monthPertemuanMap[month][pdr.ID]; exists {
+						status := studentData[p]
+						switch status {
+						case "hadir":
+							mark = "v"
+						case "sakit":
+							mark = "S"
+						case "izin":
+							mark = "I"
+						case "alpa":
+							mark = "A"
+						}
 					}
 				}
-				pdf.CellFormat(pertemuanWidth, 6, mark, "1", 0, "C", false, 0, "")
+				
+				pdf.CellFormat(pertemuanWidth, 6, mark, "1", 0, "C", fill, 0, "")
+				
+				// Reset text color for next cell
+				pdf.SetTextColor(0, 0, 0)
 			}
 		}
 

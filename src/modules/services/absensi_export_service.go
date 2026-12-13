@@ -8,6 +8,7 @@ import (
 
 	"pintu-backend/src/dtos"
 	"pintu-backend/src/modules/models"
+	"pintu-backend/src/utils"
 
 	"github.com/xuri/excelize/v2"
 )
@@ -75,6 +76,14 @@ func (s *AbsensiServiceImpl) exportGuruKelas(req *dtos.ExportAbsensiExcelRequest
 	startDate := time.Date(*req.Tahun, time.Month(*req.Bulan), 1, 0, 0, 0, 0, time.UTC)
 	endDate := startDate.AddDate(0, 1, -1) // Last day of month
 	daysInMonth := endDate.Day()
+
+	// Get Indonesian holidays for this year
+	holidays, err := utils.GetIndonesianHolidays(*req.Tahun)
+	if err != nil {
+		// If holiday API fails, just log and continue without holiday highlighting
+		fmt.Printf("Warning: gagal mengambil data hari libur: %v\n", err)
+		holidays = make(map[string]utils.Holiday)
+	}
 
 	// Get all students in rombel (only active students)
 	var pesertaDidikRombels []models.PesertaDidikRombel
@@ -157,6 +166,38 @@ func (s *AbsensiServiceImpl) exportGuruKelas(req *dtos.ExportAbsensiExcelRequest
 	// Data style (centered with border)
 	dataStyle, _ := f.NewStyle(&excelize.Style{
 		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center"},
+		Border: []excelize.Border{
+			{Type: "left", Color: "#000000", Style: 1},
+			{Type: "right", Color: "#000000", Style: 1},
+			{Type: "top", Color: "#000000", Style: 1},
+			{Type: "bottom", Color: "#000000", Style: 1},
+		},
+	})
+
+	// Weekend style (red background, with border)
+	weekendStyle, _ := f.NewStyle(&excelize.Style{
+		Alignment: &excelize.Alignment{
+			Horizontal: "center",
+			Vertical:   "center",
+		},
+		Fill: excelize.Fill{Type: "pattern", Color: []string{"#FF0000"}, Pattern: 1},
+		Font: &excelize.Font{Color: "#FFFFFF"},
+		Border: []excelize.Border{
+			{Type: "left", Color: "#000000", Style: 1},
+			{Type: "right", Color: "#000000", Style: 1},
+			{Type: "top", Color: "#000000", Style: 1},
+			{Type: "bottom", Color: "#000000", Style: 1},
+		},
+	})
+
+	// Holiday style (black background, with border, white text)
+	holidayStyle, _ := f.NewStyle(&excelize.Style{
+		Alignment: &excelize.Alignment{
+			Horizontal: "center",
+			Vertical:   "center",
+		},
+		Fill: excelize.Fill{Type: "pattern", Color: []string{"#000000"}, Pattern: 1}, // Black
+		Font: &excelize.Font{Color: "#FFFFFF"}, // White text for visibility
 		Border: []excelize.Border{
 			{Type: "left", Color: "#000000", Style: 1},
 			{Type: "right", Color: "#000000", Style: 1},
@@ -250,24 +291,43 @@ func (s *AbsensiServiceImpl) exportGuruKelas(req *dtos.ExportAbsensiExcelRequest
 			col := monthStartCol + day - 1
 			cell, _ := excelize.CoordinatesToCellName(col, row)
 			
-			if status, exists := absensiMap[pdr.ID][day]; exists {
-				switch status {
-				case "hadir":
-					f.SetCellValue(sheetName, cell, "✓")
-				case "sakit":
-					f.SetCellValue(sheetName, cell, "S")
-					countS++
-				case "izin":
-					f.SetCellValue(sheetName, cell, "I")
-					countI++
-				case "alpa":
-					f.SetCellValue(sheetName, cell, "A")
-					countA++
-				}
+			// Determine the date for this day
+			currentDate := time.Date(*req.Tahun, time.Month(*req.Bulan), day, 0, 0, 0, 0, time.UTC)
+			
+			// Determine the cell style based on day type
+			cellStyle := dataStyle
+			cellValue := ""
+			
+			// Check if weekend or holiday - show empty cell with color
+			if utils.IsWeekend(currentDate) {
+				cellStyle = weekendStyle
+				cellValue = "" // Empty cell
+			} else if utils.IsHoliday(currentDate, holidays) {
+				cellStyle = holidayStyle
+				cellValue = "" // Empty cell
 			} else {
-				f.SetCellValue(sheetName, cell, "-")
+				// Regular day - show attendance
+				if status, exists := absensiMap[pdr.ID][day]; exists {
+					switch status {
+					case "hadir":
+						cellValue = "✓"
+					case "sakit":
+						cellValue = "S"
+						countS++
+					case "izin":
+						cellValue = "I"
+						countI++
+					case "alpa":
+						cellValue = "A"
+						countA++
+					}
+				} else {
+					cellValue = "-"
+				}
 			}
-			f.SetCellStyle(sheetName, cell, cell, dataStyle)
+			
+			f.SetCellValue(sheetName, cell, cellValue)
+			f.SetCellStyle(sheetName, cell, cell, cellStyle)
 		}
 
 		// Jumlah Absen: S, I, A
@@ -367,6 +427,14 @@ func (s *AbsensiServiceImpl) exportGuruBidangStudiBulan(req *dtos.ExportAbsensiE
 	sheetName := "Daftar Kehadiran"
 	f.SetSheetName("Sheet1", sheetName)
 
+	// Get Indonesian holidays for this year
+	holidays, err := utils.GetIndonesianHolidays(*req.Tahun)
+	if err != nil {
+		// If holiday API fails, just log and continue without holiday highlighting
+		fmt.Printf("Warning: gagal mengambil data hari libur: %v\n", err)
+		holidays = make(map[string]utils.Holiday)
+	}
+
 	// Get all students in rombel (only active students)
 	var pesertaDidikRombels []models.PesertaDidikRombel
 	if err := s.db.Preload("PesertaDidik", "status = ?", "active").
@@ -400,7 +468,8 @@ func (s *AbsensiServiceImpl) exportGuruBidangStudiBulan(req *dtos.ExportAbsensiE
 
 	// Determine max pertemuan_ke in this month (default minimum 5)
 	maxPertemuan := 5
-	pertemuanTanggalMap := make(map[int]string) // pertemuan_ke -> tanggal
+	pertemuanTanggalMap := make(map[int]string) // pertemuan_ke -> tanggal (DD format)
+	pertemuanDateMap := make(map[int]time.Time) // pertemuan_ke -> full date for color determination
 	for _, absensi := range absensiList {
 		if absensi.PertemuanKe != nil && *absensi.PertemuanKe > maxPertemuan {
 			maxPertemuan = *absensi.PertemuanKe
@@ -409,6 +478,7 @@ func (s *AbsensiServiceImpl) exportGuruBidangStudiBulan(req *dtos.ExportAbsensiE
 		if absensi.PertemuanKe != nil {
 			if _, exists := pertemuanTanggalMap[*absensi.PertemuanKe]; !exists {
 				pertemuanTanggalMap[*absensi.PertemuanKe] = absensi.Tanggal.Format("02")
+				pertemuanDateMap[*absensi.PertemuanKe] = absensi.Tanggal
 			}
 		}
 	}
@@ -465,6 +535,38 @@ func (s *AbsensiServiceImpl) exportGuruBidangStudiBulan(req *dtos.ExportAbsensiE
 	// Data style (centered with border)
 	dataStyle, _ := f.NewStyle(&excelize.Style{
 		Alignment: &excelize.Alignment{Horizontal: "center", Vertical: "center"},
+		Border: []excelize.Border{
+			{Type: "left", Color: "#000000", Style: 1},
+			{Type: "right", Color: "#000000", Style: 1},
+			{Type: "top", Color: "#000000", Style: 1},
+			{Type: "bottom", Color: "#000000", Style: 1},
+		},
+	})
+
+	// Weekend style (red background, with border)
+	weekendStyle, _ := f.NewStyle(&excelize.Style{
+		Alignment: &excelize.Alignment{
+			Horizontal: "center",
+			Vertical:   "center",
+		},
+		Fill: excelize.Fill{Type: "pattern", Color: []string{"#FF0000"}, Pattern: 1},
+		Font: &excelize.Font{Color: "#FFFFFF"},
+		Border: []excelize.Border{
+			{Type: "left", Color: "#000000", Style: 1},
+			{Type: "right", Color: "#000000", Style: 1},
+			{Type: "top", Color: "#000000", Style: 1},
+			{Type: "bottom", Color: "#000000", Style: 1},
+		},
+	})
+
+	// Holiday style (black background, with border, white text)
+	holidayStyle, _ := f.NewStyle(&excelize.Style{
+		Alignment: &excelize.Alignment{
+			Horizontal: "center",
+			Vertical:   "center",
+		},
+		Fill: excelize.Fill{Type: "pattern", Color: []string{"#000000"}, Pattern: 1}, // Black
+		Font: &excelize.Font{Color: "#FFFFFF"}, // White text for visibility
 		Border: []excelize.Border{
 			{Type: "left", Color: "#000000", Style: 1},
 			{Type: "right", Color: "#000000", Style: 1},
@@ -571,24 +673,61 @@ func (s *AbsensiServiceImpl) exportGuruBidangStudiBulan(req *dtos.ExportAbsensiE
 			col := monthStartCol + p - 1
 			cell, _ := excelize.CoordinatesToCellName(col, row)
 			
-			if status, exists := absensiMap[pdr.ID][p]; exists {
-				switch status {
-				case "hadir":
-					f.SetCellValue(sheetName, cell, "✓")
-				case "sakit":
-					f.SetCellValue(sheetName, cell, "S")
-					countS++
-				case "izin":
-					f.SetCellValue(sheetName, cell, "I")
-					countI++
-				case "alpa":
-					f.SetCellValue(sheetName, cell, "A")
-					countA++
+			// Determine cell style based on the date of this pertemuan
+			cellStyle := dataStyle
+			cellValue := ""
+			
+			if currentDate, exists := pertemuanDateMap[p]; exists {
+				// Check if weekend or holiday - show empty cell with color
+				if utils.IsWeekend(currentDate) {
+					cellStyle = weekendStyle
+					cellValue = "" // Empty cell
+				} else if utils.IsHoliday(currentDate, holidays) {
+					cellStyle = holidayStyle
+					cellValue = "" // Empty cell
+				} else {
+					// Regular day - show attendance
+					if status, exists := absensiMap[pdr.ID][p]; exists {
+						switch status {
+						case "hadir":
+							cellValue = "✓"
+						case "sakit":
+							cellValue = "S"
+							countS++
+						case "izin":
+							cellValue = "I"
+							countI++
+						case "alpa":
+							cellValue = "A"
+							countA++
+						}
+					} else {
+						cellValue = "-"
+					}
 				}
 			} else {
-				f.SetCellValue(sheetName, cell, "-")
+				// No date mapping - show attendance data
+				if status, exists := absensiMap[pdr.ID][p]; exists {
+					switch status {
+					case "hadir":
+						cellValue = "✓"
+					case "sakit":
+						cellValue = "S"
+						countS++
+					case "izin":
+						cellValue = "I"
+						countI++
+					case "alpa":
+						cellValue = "A"
+						countA++
+					}
+				} else {
+					cellValue = "-"
+				}
 			}
-			f.SetCellStyle(sheetName, cell, cell, dataStyle)
+			
+			f.SetCellValue(sheetName, cell, cellValue)
+			f.SetCellStyle(sheetName, cell, cell, cellStyle)
 		}
 
 		// Jumlah Absen: S, I, A
