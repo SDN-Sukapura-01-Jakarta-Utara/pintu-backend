@@ -260,8 +260,8 @@ func (s *PesertaDidikRombelServiceImpl) GetAllWithFilter(params repositories.Get
 	if params.Limit == 0 {
 		params.Limit = 10
 	}
-	if params.Limit > 100 {
-		params.Limit = 100
+	if params.Limit > 1000 {
+		params.Limit = 1000
 	}
 	if params.Offset < 0 {
 		params.Offset = 0

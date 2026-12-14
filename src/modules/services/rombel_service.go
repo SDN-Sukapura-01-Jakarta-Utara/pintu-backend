@@ -80,8 +80,8 @@ func (s *RombelServiceImpl) GetAll(limit int, offset int) (*dtos.RombelListRespo
 	if limit == 0 {
 		limit = 10
 	}
-	if limit > 100 {
-		limit = 100
+	if limit > 1000 {
+		limit = 1000
 	}
 	if offset < 0 {
 		offset = 0
@@ -150,8 +150,8 @@ func (s *RombelServiceImpl) GetAllWithFilter(params repositories.GetRombelParams
 	if params.Limit == 0 {
 		params.Limit = 10
 	}
-	if params.Limit > 100 {
-		params.Limit = 100
+	if params.Limit > 1000 {
+		params.Limit = 1000
 	}
 	if params.Offset < 0 {
 		params.Offset = 0
